@@ -13,6 +13,7 @@ import torch
 import yaml
 from sglang.srt.distributed.parallel_state import get_world_group
 
+from ucm.integration.sglang.hicache_trace import trace_store
 from ucm.integration.sglang.metrics import measure_io
 from ucm.store.factory_v1 import UcmConnectorFactoryV1
 
@@ -296,11 +297,12 @@ class SglangUcmConnector:
                 "kv", configs, [cfg["tensor_size"] for cfg in configs]
             )
         elif getattr(mem_pool_host, "kv_buffer", None) is not None:
-            connector.store = UcmConnectorFactoryV1.create_connector(
+            store = UcmConnectorFactoryV1.create_connector(
                 ucm_store_config.name,
                 ucm_store_config.config,
                 ucm_store_config.module_path,
             )
+            connector.store = trace_store(store, "kv")
         return connector
 
     @staticmethod
@@ -391,6 +393,7 @@ class SglangUcmConnector:
                 store = UcmConnectorFactoryV1.create_connector(
                     config.name, cfg, config.module_path
                 )
+                store = trace_store(store, f"{pool_name}.{len(components)}")
                 components.append((store, size))
                 close = getattr(store, "close", None)
                 if callable(close):

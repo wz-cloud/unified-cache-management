@@ -14,6 +14,7 @@ from sglang.srt.mem_cache.hicache_storage import (
 from sglang.srt.mem_cache.memory_pool_host import HostKVCache
 from sglang.srt.runtime_context import get_model
 
+from ucm.integration.sglang.hicache_trace import enable_trace
 from ucm.integration.sglang.metrics import (
     _record_interface_duration,
     create_metrics_logger,
@@ -40,6 +41,7 @@ class UnifiedCacheStore(HiCacheStorage):
         if storage_config is None:
             raise ValueError("storage_config must be provided for UnifiedCacheStore.")
 
+        enable_trace(storage_config, UnifiedCacheStore, SglangUcmConnector)
         self.storage_config = storage_config
         self.connector: Optional[SglangUcmConnector] = None
         self.store = None
