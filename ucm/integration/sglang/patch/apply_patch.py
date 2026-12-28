@@ -75,6 +75,10 @@ def apply_all_patches() -> None:
     # HiCache predates the external linker and does not require its backports.
     try:
         install_hicache_logging(version)
+        if os.environ.get("UCM_HICACHE_TRACE", "0") == "1":
+            from ucm.integration.sglang.patch.hicache_trace import install
+
+            install()
     except Exception:
         logger.exception(
             "Failed to install UCM HiCache logging for SGLang %s; continuing.", version
