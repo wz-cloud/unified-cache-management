@@ -20,6 +20,28 @@ and can affect timing; use for diagnosis, not performance measurement.
 收集所有 rank 从预埋前到测试后、备份队列处理完毕的日志。日志按每组 64 个记录
 完整页 key，不记录 token 内容或 KV 数据。日志量及耗时会增加，不用于性能测量。
 
+## L3 lookup / L3 查询
+
+`ENABLE_UCM_PATCH=1` enables the following INFO log even when
+`UCM_HICACHE_TRACE=0`. Each successful HiCache query on a UCM backend logs
+one line per querying rank, including misses and retries.
+只需启用 `ENABLE_UCM_PATCH=1`。使用 UCM 后端时，每个执行查询的 rank 每次正常返回
+都会记录一条 INFO 日志，包括零命中和重试。
+
+```text
+[dp_rank=0 attn_dp_rank=0 tp_rank=0] [CacheLookup] request_id=r1 query_tokens=4096 hit_tokens=2048 pp_rank=0 attn_cp_rank=0 assume_stored=False
+```
+
+`query_tokens` measures the requested prefetch span. `hit_tokens` counts the
+local matching prefix before rank synchronization. With `assume_stored=True`,
+HiCache reused a prior result without querying storage again. Compare ranks
+individually and correlate with `[CacheMatch]` by `request_id` for final reuse.
+For replicated MLA KV, check TP rank 0 because other ranks may skip the KV lookup.
+`query_tokens` 是本次预取的 token 数，`hit_tokens` 是跨 rank 同步前的本地命中前缀长度。
+`assume_stored=True` 表示沿用已有结果，本次未重新查询存储。逐个比较各 rank 的结果，
+不要累加。按 `request_id` 对照 `[CacheMatch]` 查看最终复用量。对于多卡复制的 MLA KV，
+重点看 TP rank 0，其他 rank 可能跳过 KV 查询。
+
 ## Interpretation / 判读
 
 - `hook`: installed hooks; missing or inherited methods are explicitly reported.

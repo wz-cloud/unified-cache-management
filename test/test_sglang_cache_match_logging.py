@@ -265,6 +265,9 @@ def hicache_hooks(caplog, monkeypatch, request):
             return self.reqs
 
     class Controller(types.SimpleNamespace):
+        def _storage_hit_query(self, operation):
+            return operation.lookup(None)
+
         def _page_transfer(self, operation):
             return operation.read()
 
@@ -438,6 +441,56 @@ def test_hicache_v2_load_failure(hicache_hooks, caplog, name, stage, message):
     assert bool(caplog.records[0].exc_info) == (stage == "wait")
 
 
+@pytest.mark.parametrize("hit_tokens", [0, 128, 512])
+def test_hicache_lookup_logs_local_prefix(hicache_hooks, caplog, hit_tokens):
+    _, controller, _ = hicache_hooks
+    connector = controller.storage_backend.connector
+    connector.tp_rank = 1
+    controller.storage_config.attn_cp_rank = 2
+    result = (["key"] * (hit_tokens // 128), hit_tokens)
+    op = types.SimpleNamespace(
+        request_id="b", token_ids=range(512), lookup=Mock(return_value=result)
+    )
+
+    assert controller._storage_hit_query(op, pp_rank=3) is result
+    op.lookup.assert_called_once_with(3)
+    assert connector.request_log_context.get() is None
+    assert caplog.messages == [
+        "[dp_rank=1 attn_dp_rank=2 tp_rank=1] [CacheLookup] request_id=b "
+        f"query_tokens=512 hit_tokens={hit_tokens} pp_rank=3 attn_cp_rank=2 "
+        "assume_stored=False"
+    ]
+
+
+def test_hicache_lookup_distinguishes_assumed_hit_and_retry(hicache_hooks, caplog):
+    _, controller, _ = hicache_hooks
+    op = types.SimpleNamespace(
+        request_id="b",
+        token_ids=range(256),
+        lookup=Mock(return_value=(["key"], 256)),
+    )
+    # The base controller has no pp_rank argument or assume_stored field.
+    base = type(controller).__base__(**vars(controller))
+    base._storage_hit_query(op)
+    op.assume_stored = True
+    controller._storage_hit_query(op)
+    assert len(caplog.records) == 2
+    assert "query_tokens=256 hit_tokens=256 pp_rank=0" in caplog.messages[0]
+    assert caplog.messages[0].endswith("assume_stored=False")
+    assert caplog.messages[1].endswith("assume_stored=True")
+
+
+def test_hicache_lookup_ignores_other_backend(hicache_hooks, caplog):
+    _, controller, _ = hicache_hooks
+    controller.storage_backend = object()
+    result = ([], 0)
+    op = types.SimpleNamespace(
+        request_id="b", token_ids=range(256), lookup=Mock(return_value=result)
+    )
+    assert controller._storage_hit_query(op) is result
+    assert not caplog.records
+
+
 @pytest.mark.parametrize("hicache_hooks", ["0.5.21", "0.5.22"], indirect=True)
 def test_lookup_preserves_version_specific_arguments_and_errors(hicache_hooks, caplog):
     _, controller, _ = hicache_hooks
@@ -450,6 +503,7 @@ def test_lookup_preserves_version_specific_arguments_and_errors(hicache_hooks, c
     with pytest.raises(RuntimeError, match="lookup"):
         controller._storage_hit_query(op, pp_rank=3)
     op.lookup.assert_called_once_with(3)
+    assert len(caplog.records) == 1
     assert "[CacheLookup] lookup_failed request_id=b" in caplog.messages[0]
     assert "error=RuntimeError('lookup')" in caplog.messages[0]
     assert not caplog.records[0].exc_info

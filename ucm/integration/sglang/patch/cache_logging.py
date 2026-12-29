@@ -215,7 +215,10 @@ def _wrap_hicache_extend(original):
     return prepare_for_extend
 
 
-def _wrap_hicache_prefetch(original, event, release):
+def _wrap_hicache_prefetch(original, method, release):
+    is_lookup = method == "_storage_hit_query"
+    event = "[CacheLookup] lookup_failed" if is_lookup else "[CacheLoad] load_failed"
+
     @wraps(original)
     def prefetch(self, operation, *args, **kwargs):
         connector = _get_ucm_connector(self)
@@ -223,19 +226,42 @@ def _wrap_hicache_prefetch(original, event, release):
             return original(self, operation, *args, **kwargs)
         dp, attn_dp, tp = _hicache_log_ranks(self, connector)
         rid = getattr(operation, "request_id", None)
-        prefix = (
-            f"[dp_rank={dp} attn_dp_rank={attn_dp} tp_rank={tp}] "
-            f"{event} request_id={rid}"
-        )
+        ranks = f"[dp_rank={dp} attn_dp_rank={attn_dp} tp_rank={tp}]"
+        prefix = f"{ranks} {event} request_id={rid}"
         # In 0.5.21 only the PP query worker catches and logs these errors.
         controller_logs_traceback = release >= (0, 5, 22) or (
             release == (0, 5, 21) and kwargs.get("pp_rank") is not None
         )
         token = connector.request_log_context.set((prefix, controller_logs_traceback))
         try:
-            return original(self, operation, *args, **kwargs)
+            result = original(self, operation, *args, **kwargs)
         finally:
             connector.request_log_context.reset(token)
+        if not is_lookup:
+            return result
+
+        # Local prefix before rank synchronization and prefetch admission.
+        try:
+            query_tokens = len(operation.token_ids)
+            _, hit_tokens = result
+        except (AttributeError, TypeError, ValueError):
+            logger.warning_once(
+                "HiCache lookup fields unavailable, skipping lookup log."
+            )
+            return result
+        pp_rank = kwargs.get("pp_rank", args[0] if args else None)
+        logger.info(
+            "%s [CacheLookup] request_id=%s query_tokens=%d hit_tokens=%d "
+            "pp_rank=%d attn_cp_rank=%d assume_stored=%s",
+            ranks,
+            rid,
+            query_tokens,
+            hit_tokens,
+            connector.pp_rank if pp_rank is None else pp_rank,
+            getattr(self.storage_config, "attn_cp_rank", 0),
+            getattr(operation, "assume_stored", False),
+        )
+        return result
 
     return prefetch
 
@@ -244,15 +270,15 @@ def install_hicache_logging(version: str) -> None:
     match = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
     release = tuple(map(int, match.groups())) if match else ()
 
-    def patch(cls, method, event=None):
+    def patch(cls, method):
         # Inherited methods are already wrapped on the base controller.
         original = vars(cls).get(method)
         if original is None or getattr(original, "_ucm_hicache_logging", False):
             return
-        if event is None:
+        if method == "prepare_for_extend":
             wrapped = _wrap_hicache_extend(original)
         else:
-            wrapped = _wrap_hicache_prefetch(original, event, release)
+            wrapped = _wrap_hicache_prefetch(original, method, release)
         wrapped._ucm_hicache_logging = True
         setattr(cls, method, wrapped)
 
@@ -261,8 +287,8 @@ def install_hicache_logging(version: str) -> None:
             for name in ("HiCacheController", "HybridCacheController"):
                 cls = getattr(module, name, None)
                 if cls is not None:
-                    patch(cls, "_storage_hit_query", "[CacheLookup] lookup_failed")
-                    patch(cls, "_page_transfer", "[CacheLoad] load_failed")
+                    patch(cls, "_storage_hit_query")
+                    patch(cls, "_page_transfer")
             batch = getattr(module, "ScheduleBatch", None)
             if batch is not None:
                 patch(batch, "prepare_for_extend")
