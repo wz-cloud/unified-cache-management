@@ -37,6 +37,11 @@ def _wrap_hicache_operation_init(original, lookup_request):
         if req is None:
             return
         try:
+            # Preserve the same prompt length as CacheMatch before async lookup.
+            input_ids = getattr(req, "origin_input_ids", None)
+            self._ucm_total_tokens = (
+                len(input_ids) if input_ids is not None else "unknown"
+            )
             # The scheduler has refreshed the match before constructing the operation.
             device = getattr(req, "prefix_len", None)
             if device is None:
@@ -50,15 +55,14 @@ def _wrap_hicache_operation_init(original, lookup_request):
     return init
 
 
-def _hicache_lookup_tiers(controller, operation):
-    tiers = getattr(operation, "_ucm_lookup_tiers", None)
-    if tiers is None:
+def _hicache_lookup_source(controller, operation):
+    if not hasattr(operation, "_ucm_total_tokens"):
         # PP workers reconstruct operations from broadcast tickets.
         states = getattr(controller, "pp_prefetch_states", None) or {}
         state = states.get(getattr(operation, "request_id", None))
         if state is not None and state.operation is operation:
-            tiers = getattr(state.ticket, "_ucm_lookup_tiers", None)
-    return tiers
+            return state.ticket
+    return operation
 
 
 def _log_cache_match(req, ranks, device, external, host=None):
@@ -264,6 +268,52 @@ def _wrap_hicache_extend(original):
     return prepare_for_extend
 
 
+def _log_lookup_skip(controller, rid, reason):
+    connector = _get_ucm_connector(controller)
+    if connector is None:
+        return
+    logger.info(
+        "[dp_rank=%d attn_dp_rank=%d tp_rank=%d] [CacheLookup] "
+        "request_id=%s skipped=True reason=%s "
+        "prefetch_tokens_occupied=%s prefetch_capacity_limit=%s",
+        *_hicache_log_ranks(controller, connector),
+        rid,
+        reason,
+        getattr(controller, "prefetch_tokens_occupied", None),
+        getattr(controller, "prefetch_capacity_limit", None),
+    )
+
+
+def _wrap_prefetch_limit(original, lookup_request):
+    @wraps(original)
+    def rate_limited(self):
+        limited = original(self)
+        req = lookup_request.get()
+        # Buffer mode checks capacity after lookup and can park a known hit.
+        if limited and req is not None and self.host_memory_mode != "buffer_only":
+            _log_lookup_skip(self, req.rid, "rate_limited")
+        return limited
+
+    return rate_limited
+
+
+def _wrap_lookup_sync(original):
+    @wraps(original)
+    def sync(self, operation, *args, **kwargs):
+        # Even a skipped query participates in the rank collective. A real
+        # zero-hit query or a failed query must not be classified as skipped.
+        skipped = not getattr(operation, "_ucm_lookup_started", False)
+        result = original(self, operation, *args, **kwargs)
+        if skipped and _get_ucm_connector(self) is not None:
+            if operation.is_terminated():
+                _log_lookup_skip(self, operation.request_id, "terminated_before_lookup")
+            elif self.storage_stop_event.is_set():
+                _log_lookup_skip(self, operation.request_id, "storage_stopped")
+        return result
+
+    return sync
+
+
 def _wrap_hicache_prefetch(original, method, release):
     is_lookup = method == "_storage_hit_query"
     event = "[CacheLookup] lookup_failed" if is_lookup else "[CacheLoad] load_failed"
@@ -273,6 +323,8 @@ def _wrap_hicache_prefetch(original, method, release):
         connector = _get_ucm_connector(self)
         if connector is None:
             return original(self, operation, *args, **kwargs)
+        if is_lookup:
+            operation._ucm_lookup_started = True
         dp, attn_dp, tp = _hicache_log_ranks(self, connector)
         rid = getattr(operation, "request_id", None)
         ranks = f"[dp_rank={dp} attn_dp_rank={attn_dp} tp_rank={tp}]"
@@ -297,19 +349,21 @@ def _wrap_hicache_prefetch(original, method, release):
                 "HiCache lookup fields unavailable, skipping lookup log."
             )
             return result
-        tiers = _hicache_lookup_tiers(self, operation)
+        source = _hicache_lookup_source(self, operation)
+        tiers = getattr(source, "_ucm_lookup_tiers", None)
         if tiers is None:
-            device = host = total = "unknown"
+            device = host = total_hit_tokens = "unknown"
         else:
             device, host = tiers
-            total = device + host + hit_tokens
+            total_hit_tokens = device + host + hit_tokens
         logger.info(
-            "%s [CacheLookup] request_id=%s total_hit_tokens=%s "
+            "%s [CacheLookup] request_id=%s total_tokens=%s total_hit_tokens=%s "
             "hit_hbm_tokens=%s hit_external_tokens=%d hit_host_tokens=%s "
             "assume_stored=%s",
             ranks,
             rid,
-            total,
+            getattr(source, "_ucm_total_tokens", "unknown"),
+            total_hit_tokens,
             device,
             hit_tokens,
             host,
@@ -334,6 +388,10 @@ def install_hicache_logging(version: str) -> None:
             return
         if method == "_prefetch_kvcache":
             wrapped = _wrap_hicache_request(original, lookup_request)
+        elif method == "prefetch_rate_limited":
+            wrapped = _wrap_prefetch_limit(original, lookup_request)
+        elif method == "_sync_prefetch_hit_query":
+            wrapped = _wrap_lookup_sync(original)
         elif method == "__init__":
             wrapped = _wrap_hicache_operation_init(original, lookup_request)
         elif method == "prepare_for_extend":
@@ -357,6 +415,9 @@ def install_hicache_logging(version: str) -> None:
             for name in ("HiCacheController", "HybridCacheController"):
                 cls = getattr(module, name, None)
                 if cls is not None:
+                    if name == "HiCacheController":
+                        patch(cls, "prefetch_rate_limited")
+                    patch(cls, "_sync_prefetch_hit_query")
                     patch(cls, "_storage_hit_query")
                     patch(cls, "_page_transfer")
             batch = getattr(module, "ScheduleBatch", None)
