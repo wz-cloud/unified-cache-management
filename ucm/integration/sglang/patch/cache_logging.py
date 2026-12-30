@@ -12,6 +12,55 @@ from ucm.logger import init_logger
 logger = init_logger(__name__)
 
 
+def _wrap_hicache_request(original, lookup_request):
+    @wraps(original)
+    def prefetch(self, req, *args, **kwargs):
+        controller = getattr(
+            getattr(self, "tree_cache", None), "cache_controller", None
+        )
+        if _get_ucm_connector(controller) is None:
+            return original(self, req, *args, **kwargs)
+        token = lookup_request.set(req)
+        try:
+            return original(self, req, *args, **kwargs)
+        finally:
+            lookup_request.reset(token)
+
+    return prefetch
+
+
+def _wrap_hicache_operation_init(original, lookup_request):
+    @wraps(original)
+    def init(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        req = lookup_request.get()
+        if req is None:
+            return
+        try:
+            # The scheduler has refreshed the match before constructing the operation.
+            device = getattr(req, "prefix_len", None)
+            if device is None:
+                device = len(req.prefix_indices)
+            self._ucm_lookup_tiers = (device, req.host_hit_length)
+        except (AttributeError, TypeError):
+            logger.warning_once(
+                "HiCache prefetch match fields unavailable; lookup tiers are unknown."
+            )
+
+    return init
+
+
+def _hicache_lookup_tiers(controller, operation):
+    tiers = getattr(operation, "_ucm_lookup_tiers", None)
+    if tiers is None:
+        # PP workers reconstruct operations from broadcast tickets.
+        states = getattr(controller, "pp_prefetch_states", None) or {}
+        state = states.get(getattr(operation, "request_id", None))
+        if state is not None and state.operation is operation:
+            tiers = getattr(state.ticket, "_ucm_lookup_tiers", None)
+    return tiers
+
+
 def _log_cache_match(req, ranks, device, external, host=None):
     # Chunked prefill may revisit the request after KV has moved into HBM.
     if getattr(req, "_ucm_cache_match_logged", False):
@@ -215,7 +264,10 @@ def _wrap_hicache_extend(original):
     return prepare_for_extend
 
 
-def _wrap_hicache_prefetch(original, event, release):
+def _wrap_hicache_prefetch(original, method, release):
+    is_lookup = method == "_storage_hit_query"
+    event = "[CacheLookup] lookup_failed" if is_lookup else "[CacheLoad] load_failed"
+
     @wraps(original)
     def prefetch(self, operation, *args, **kwargs):
         connector = _get_ucm_connector(self)
@@ -223,46 +275,90 @@ def _wrap_hicache_prefetch(original, event, release):
             return original(self, operation, *args, **kwargs)
         dp, attn_dp, tp = _hicache_log_ranks(self, connector)
         rid = getattr(operation, "request_id", None)
-        prefix = (
-            f"[dp_rank={dp} attn_dp_rank={attn_dp} tp_rank={tp}] "
-            f"{event} request_id={rid}"
-        )
+        ranks = f"[dp_rank={dp} attn_dp_rank={attn_dp} tp_rank={tp}]"
+        prefix = f"{ranks} {event} request_id={rid}"
         # In 0.5.21 only the PP query worker catches and logs these errors.
         controller_logs_traceback = release >= (0, 5, 22) or (
             release == (0, 5, 21) and kwargs.get("pp_rank") is not None
         )
         token = connector.request_log_context.set((prefix, controller_logs_traceback))
         try:
-            return original(self, operation, *args, **kwargs)
+            result = original(self, operation, *args, **kwargs)
         finally:
             connector.request_log_context.reset(token)
+        if not is_lookup:
+            return result
+
+        # Local prefix before rank synchronization and prefetch admission.
+        try:
+            _, hit_tokens = result
+        except (AttributeError, TypeError, ValueError):
+            logger.warning_once(
+                "HiCache lookup fields unavailable, skipping lookup log."
+            )
+            return result
+        tiers = _hicache_lookup_tiers(self, operation)
+        if tiers is None:
+            device = host = total = "unknown"
+        else:
+            device, host = tiers
+            total = device + host + hit_tokens
+        logger.info(
+            "%s [CacheLookup] request_id=%s total_hit_tokens=%s "
+            "hit_hbm_tokens=%s hit_external_tokens=%d hit_host_tokens=%s "
+            "assume_stored=%s",
+            ranks,
+            rid,
+            total,
+            device,
+            hit_tokens,
+            host,
+            getattr(operation, "assume_stored", False),
+        )
+        return result
 
     return prefetch
 
 
 def install_hicache_logging(version: str) -> None:
+    from contextvars import ContextVar
+
+    lookup_request = ContextVar("ucm_hicache_lookup_request", default=None)
     match = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
     release = tuple(map(int, match.groups())) if match else ()
 
-    def patch(cls, method, event=None):
+    def patch(cls, method):
         # Inherited methods are already wrapped on the base controller.
         original = vars(cls).get(method)
         if original is None or getattr(original, "_ucm_hicache_logging", False):
             return
-        if event is None:
+        if method == "_prefetch_kvcache":
+            wrapped = _wrap_hicache_request(original, lookup_request)
+        elif method == "__init__":
+            wrapped = _wrap_hicache_operation_init(original, lookup_request)
+        elif method == "prepare_for_extend":
             wrapped = _wrap_hicache_extend(original)
         else:
-            wrapped = _wrap_hicache_prefetch(original, event, release)
+            wrapped = _wrap_hicache_prefetch(original, method, release)
         wrapped._ucm_hicache_logging = True
         setattr(cls, method, wrapped)
 
     def on_import(module):
         try:
+            scheduler = getattr(module, "Scheduler", None)
+            if scheduler is not None:
+                patch(scheduler, "_prefetch_kvcache")
+            elif getattr(module, "PrefetchOperation", None) is not None:
+                register_post_import_hook(on_import, "sglang.srt.managers.scheduler")
+            for name in ("PrefetchOperation", "PPPrefetchTicket"):
+                cls = getattr(module, name, None)
+                if cls is not None:
+                    patch(cls, "__init__")
             for name in ("HiCacheController", "HybridCacheController"):
                 cls = getattr(module, name, None)
                 if cls is not None:
-                    patch(cls, "_storage_hit_query", "[CacheLookup] lookup_failed")
-                    patch(cls, "_page_transfer", "[CacheLoad] load_failed")
+                    patch(cls, "_storage_hit_query")
+                    patch(cls, "_page_transfer")
             batch = getattr(module, "ScheduleBatch", None)
             if batch is not None:
                 patch(batch, "prepare_for_extend")
